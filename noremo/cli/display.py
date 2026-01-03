@@ -192,9 +192,13 @@ def display_removal_detail(removal: Removal) -> None:
     content.append("URL: ", style="bold")
     content.append(f"{article.url}\n")
     content.append("Source: ", style="bold")
-    content.append(f"{article.source.name if article.source else 'Unknown'}\n\n")
+    content.append(f"{article.source.name if article.source else 'Unknown'}\n")
 
-    content.append("Removal Type: ", style="bold")
+    if article.excerpt:
+        content.append("\nExcerpt: ", style="bold")
+        content.append(f"{article.excerpt}\n", style="dim")
+
+    content.append("\nRemoval Type: ", style="bold")
     content.append(f"{removal.removal_type}\n", style="red")
     content.append("Detected At: ", style="bold")
     content.append(f"{format_datetime(removal.detected_at)}\n")
@@ -259,6 +263,7 @@ def display_removal_alert(
     url: str,
     source: str,
     removal_type: str,
+    excerpt: Optional[str] = None,
 ) -> None:
     """Display a prominent alert for a detected removal."""
     # Play alert sound
@@ -272,7 +277,10 @@ def display_removal_alert(
     content.append(f"{source}\n")
     content.append("Type: ", style="bold")
     content.append(f"{removal_type}\n")
-    content.append("URL: ", style="bold")
+    if excerpt:
+        content.append("\n")
+        content.append(f"{excerpt}\n", style="dim italic")
+    content.append("\nURL: ", style="bold")
     content.append(url, style="dim")
 
     panel = Panel(

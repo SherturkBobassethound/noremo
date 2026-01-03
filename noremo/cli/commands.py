@@ -29,7 +29,7 @@ from noremo.cli.display import (
 from noremo.config import settings
 from noremo.db import Article, Removal, Source, get_session, init_db
 from noremo.db.models import ArticleStatus, SourceType
-from noremo.logging import get_logger, log_removal, setup_logging
+from noremo.logging import get_logger, log_removal, log_suppression, setup_logging
 
 app = typer.Typer(
     name="noremo",
@@ -200,13 +200,19 @@ def scan(
                             if existing.scalar_one_or_none():
                                 continue
 
-                            # Create new article
+                            # Create new article with excerpt
                             content_hash = compute_content_hash(article_data.content)
+                            # Extract first ~200 chars as excerpt, clean whitespace
+                            excerpt = " ".join(article_data.content.split())[:200]
+                            if len(article_data.content) > 200:
+                                excerpt = excerpt.rsplit(" ", 1)[0] + "..."
+
                             article = Article(
                                 source_id=source.id,
                                 url=article_data.url,
                                 title=article_data.title,
                                 author=article_data.author,
+                                excerpt=excerpt,
                                 published_at=article_data.published_at,
                                 content_hash=content_hash,
                                 status=ArticleStatus.ACTIVE.value,
@@ -247,20 +253,28 @@ def scan(
 @app.command()
 def check(
     limit: int = typer.Option(100, "--limit", "-l", help="Maximum articles to check"),
+    max_age_hours: int = typer.Option(24, "--max-age", help="Only check articles younger than this (hours)"),
 ):
-    """Check stored articles for removal."""
+    """Check stored articles for removal.
+
+    Focuses on detecting quick removals (within 24 hours) which are more
+    likely to indicate censorship or suppression.
+    """
+    from datetime import timedelta
     from noremo.detector import RemovalAnalyzer
     from noremo.logging import log_removal
 
     async def _check():
         logger = get_logger()
         start_time = datetime.now(timezone.utc)
+        cutoff_time = start_time - timedelta(hours=max_age_hours)
 
         async with get_session() as session:
-            # Get articles to check (oldest checked first)
+            # Only check fresh articles (< max_age_hours old) - quick removals are suspicious
             query = (
                 select(Article)
                 .where(Article.status == ArticleStatus.ACTIVE.value)
+                .where(Article.first_seen_at >= cutoff_time)
                 .order_by(Article.last_checked_at.asc().nullsfirst())
                 .limit(limit)
             )
@@ -288,12 +302,13 @@ def check(
                         if event:
                             removal_count += 1
 
-                            # Display alert
+                            # Display alert with excerpt
                             display_removal_alert(
                                 title=event.article_title,
                                 url=event.article_url,
                                 source=event.source_name,
                                 removal_type=event.removal_type.value,
+                                excerpt=article.excerpt,
                             )
 
                             # Log the removal
@@ -323,17 +338,27 @@ def check(
 @app.command()
 def monitor(
     scan_interval: int = typer.Option(
-        None, "--scan-interval", help="Scan interval in seconds"
+        300, "--scan-interval", help="Scan interval in seconds (default: 5 min)"
     ),
     check_interval: int = typer.Option(
-        None, "--check-interval", help="Check interval in seconds"
+        3600, "--check-interval", help="Check for removals interval in seconds (default: 1 hour)"
+    ),
+    analysis_interval: int = typer.Option(
+        1800, "--analysis-interval", help="Suppression analysis interval in seconds (default: 30 min)"
+    ),
+    cleanup_interval: int = typer.Option(
+        3600, "--cleanup-interval", help="Cleanup interval in seconds (default: 1 hour)"
     ),
 ):
-    """Run continuous monitoring loop."""
-    import signal
+    """Run continuous monitoring loop.
 
-    scan_int = scan_interval or settings.scan_interval
-    check_int = check_interval or settings.check_interval
+    - Scans for new articles every 5 minutes
+    - Checks for quick removals every hour
+    - Analyzes for suppression every 30 minutes
+    - Cleans up old articles every hour
+    """
+    import signal
+    import subprocess
 
     running = True
 
@@ -345,35 +370,56 @@ def monitor(
     signal.signal(signal.SIGINT, handle_signal)
     signal.signal(signal.SIGTERM, handle_signal)
 
-    print_info(f"Starting monitor (scan: {scan_int}s, check: {check_int}s)")
+    print_info(f"Starting monitor:")
+    print_info(f"  Scan: every {scan_interval}s ({scan_interval//60}min)")
+    print_info(f"  Check removals: every {check_interval}s ({check_interval//60}min)")
+    print_info(f"  Suppression analysis: every {analysis_interval}s ({analysis_interval//60}min)")
+    print_info(f"  Cleanup: every {cleanup_interval}s ({cleanup_interval//60}min)")
     print_info("Press Ctrl+C to stop")
 
     last_scan = datetime.min
     last_check = datetime.min
+    last_analysis = datetime.min
+    last_cleanup = datetime.min
 
     while running:
         now = datetime.now()
 
         # Run scan if interval elapsed
-        if (now - last_scan).total_seconds() >= scan_int:
+        if (now - last_scan).total_seconds() >= scan_interval:
             console.print("\n[blue]Running scan...[/blue]")
             try:
-                # Import here to avoid circular imports
-                import subprocess
                 subprocess.run(["noremo", "scan"], check=False)
             except Exception as e:
                 print_error(f"Scan failed: {e}")
             last_scan = datetime.now()
 
         # Run check if interval elapsed
-        if (now - last_check).total_seconds() >= check_int:
-            console.print("\n[blue]Running check...[/blue]")
+        if (now - last_check).total_seconds() >= check_interval:
+            console.print("\n[blue]Running removal check...[/blue]")
             try:
-                import subprocess
                 subprocess.run(["noremo", "check"], check=False)
             except Exception as e:
                 print_error(f"Check failed: {e}")
             last_check = datetime.now()
+
+        # Run suppression analysis if interval elapsed
+        if (now - last_analysis).total_seconds() >= analysis_interval:
+            console.print("\n[yellow]Running suppression analysis...[/yellow]")
+            try:
+                subprocess.run(["noremo", "analyze-suppression"], check=False)
+            except Exception as e:
+                print_error(f"Suppression analysis failed: {e}")
+            last_analysis = datetime.now()
+
+        # Run cleanup if interval elapsed
+        if (now - last_cleanup).total_seconds() >= cleanup_interval:
+            console.print("\n[dim]Running cleanup...[/dim]")
+            try:
+                subprocess.run(["noremo", "cleanup"], check=False)
+            except Exception as e:
+                print_error(f"Cleanup failed: {e}")
+            last_cleanup = datetime.now()
 
         # Sleep a bit before next iteration
         if running:
@@ -448,6 +494,73 @@ def status():
 
 
 @app.command()
+def cleanup(
+    max_age_days: int = typer.Option(2, "--max-age", "-a", help="Delete articles older than this (days)"),
+    dry_run: bool = typer.Option(False, "--dry-run", "-n", help="Show what would be deleted without deleting"),
+):
+    """Clean up old articles that weren't removed.
+
+    Deletes articles older than max_age_days that are still active (not removed).
+    This keeps the database small by only retaining articles during the critical
+    window when quick removals would be detected.
+
+    Removed articles and their data are preserved.
+    """
+    from datetime import timedelta
+    from sqlalchemy import delete
+    from noremo.db.models import Snapshot, SuppressedNews
+
+    async def _cleanup():
+        start_time = datetime.now(timezone.utc)
+        cutoff_time = start_time - timedelta(days=max_age_days)
+
+        async with get_session() as session:
+            # Find old active articles (not removed)
+            query = (
+                select(Article)
+                .where(Article.status == ArticleStatus.ACTIVE.value)
+                .where(Article.first_seen_at < cutoff_time)
+            )
+            result = await session.execute(query)
+            old_articles = result.scalars().all()
+
+            if not old_articles:
+                print_info("No old articles to clean up")
+                return
+
+            article_ids = [a.id for a in old_articles]
+
+            if dry_run:
+                print_info(f"Would delete {len(old_articles)} articles older than {max_age_days} days:")
+                for article in old_articles[:10]:
+                    age_hours = (start_time - article.first_seen_at).total_seconds() / 3600
+                    console.print(f"  [dim]{article.id}[/dim] {article.title[:50]}... [dim]({age_hours:.0f}h old)[/dim]")
+                if len(old_articles) > 10:
+                    console.print(f"  [dim]... and {len(old_articles) - 10} more[/dim]")
+                return
+
+            # Delete related records first (respecting foreign keys)
+            # Delete suppressed_news records
+            await session.execute(
+                delete(SuppressedNews).where(SuppressedNews.article_id.in_(article_ids))
+            )
+
+            # Delete snapshots
+            await session.execute(
+                delete(Snapshot).where(Snapshot.article_id.in_(article_ids))
+            )
+
+            # Delete articles
+            await session.execute(
+                delete(Article).where(Article.id.in_(article_ids))
+            )
+
+            print_success(f"Cleaned up {len(old_articles)} old articles (>{max_age_days} days)")
+
+    asyncio.run(_cleanup())
+
+
+@app.command()
 def removals(
     limit: int = typer.Option(50, "--limit", "-l", help="Number of removals to show"),
     export: Optional[str] = typer.Option(None, "--export", "-e", help="Export to file (json/csv)"),
@@ -484,6 +597,7 @@ def removals(
                             "id": r.id,
                             "article_title": r.article.title if r.article else None,
                             "article_url": r.article.url if r.article else None,
+                            "article_excerpt": r.article.excerpt if r.article else None,
                             "removal_type": r.removal_type,
                             "detected_at": r.detected_at.isoformat() if r.detected_at else None,
                             "redirect_url": r.redirect_url,
@@ -494,11 +608,12 @@ def removals(
                     import csv
                     with open(export_path, "w", newline="") as f:
                         writer = csv.writer(f)
-                        writer.writerow(["id", "title", "url", "type", "detected_at", "notes"])
+                        writer.writerow(["id", "title", "excerpt", "url", "type", "detected_at", "notes"])
                         for r in removal_list:
                             writer.writerow([
                                 r.id,
                                 r.article.title if r.article else "",
+                                r.article.excerpt if r.article else "",
                                 r.article.url if r.article else "",
                                 r.removal_type,
                                 r.detected_at.isoformat() if r.detected_at else "",
@@ -608,7 +723,7 @@ def analyze_suppression(
             ]
 
             if candidates:
-                # Play sound for new high-priority suppressions
+                # Log and alert for high-priority suppressions
                 high_priority = [c for c in candidates if c.suppression_likelihood >= 7 and c.legitimacy_rating >= 7]
                 if high_priority:
                     for c in high_priority[:3]:  # Alert for top 3
@@ -617,6 +732,17 @@ def analyze_suppression(
                             legitimacy=c.legitimacy_rating,
                             suppression=c.suppression_likelihood,
                             indicators=c.indicators or [],
+                        )
+                        # Log to suppressed.log and suppressed.json
+                        log_suppression(
+                            article_title=c.article_title,
+                            article_url=c.article_url,
+                            article_excerpt=None,  # Not available in result
+                            legitimacy_rating=c.legitimacy_rating,
+                            suppression_likelihood=c.suppression_likelihood,
+                            source_count=c.source_count,
+                            indicators=c.indicators or [],
+                            notes=c.notes,
                         )
 
                 console.print(f"\n[bold red]Top Suppression Candidates:[/bold red]")
@@ -798,13 +924,6 @@ def suppression_detail(
                 console.print(f"  [dim]{record.notes}[/dim]")
 
     asyncio.run(_detail())
-
-
-@app.command()
-def dashboard():
-    """Launch the interactive dashboard UI."""
-    from noremo.cli.dashboard import run_dashboard
-    run_dashboard()
 
 
 if __name__ == "__main__":

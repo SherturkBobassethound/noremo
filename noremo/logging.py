@@ -57,6 +57,34 @@ class JSONRemovalHandler(RotatingFileHandler):
                 self.handleError(record)
 
 
+class SuppressionFileHandler(RotatingFileHandler):
+    """Handler specifically for suppression events - writes to suppressed.log."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """Only emit records tagged as suppression events."""
+        if getattr(record, "suppression_event", False):
+            super().emit(record)
+
+
+class JSONSuppressionHandler(RotatingFileHandler):
+    """Handler that writes suppression events as JSON lines."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """Write suppression events as JSON."""
+        if not getattr(record, "suppression_event", False):
+            return
+
+        suppression_data = getattr(record, "suppression_data", None)
+        if suppression_data:
+            try:
+                json_line = json.dumps(suppression_data, default=str) + "\n"
+                stream = self.stream
+                stream.write(json_line)
+                self.flush()
+            except Exception:
+                self.handleError(record)
+
+
 class NoremoFormatter(logging.Formatter):
     """Custom formatter for Noremo log files."""
 
@@ -70,6 +98,8 @@ class NoremoFormatter(logging.Formatter):
         # Check for special event types
         if getattr(record, "removal_event", False):
             level = "REMOVAL"
+        elif getattr(record, "suppression_event", False):
+            level = "SUPPRESSION"
         elif getattr(record, "scan_event", False):
             level = "SCAN"
         elif getattr(record, "check_event", False):
@@ -158,6 +188,27 @@ def setup_logging(
     )
     json_handler.setLevel(logging.INFO)
     logger.addHandler(json_handler)
+
+    # Suppressed log file handler (human-readable)
+    suppressed_log_path = log_dir / "suppressed.log"
+    suppressed_handler = SuppressionFileHandler(
+        suppressed_log_path,
+        maxBytes=10 * 1024 * 1024,
+        backupCount=10,
+    )
+    suppressed_handler.setFormatter(NoremoFormatter())
+    suppressed_handler.setLevel(logging.INFO)
+    logger.addHandler(suppressed_handler)
+
+    # JSON suppressed handler (machine-readable)
+    json_suppressed_path = log_dir / "suppressed.json"
+    json_suppressed_handler = JSONSuppressionHandler(
+        json_suppressed_path,
+        maxBytes=10 * 1024 * 1024,
+        backupCount=10,
+    )
+    json_suppressed_handler.setLevel(logging.INFO)
+    logger.addHandler(json_suppressed_handler)
 
     # Error log handler
     error_log_path = log_dir / "errors.log"
@@ -252,4 +303,54 @@ def log_check_complete(
     logger.info(
         f"Check complete: {articles_checked} articles checked, {removals_found} removals found ({duration_seconds:.1f}s)",
         extra={"check_event": True},
+    )
+
+
+def log_suppression(
+    article_title: str,
+    article_url: str,
+    article_excerpt: Optional[str],
+    legitimacy_rating: int,
+    suppression_likelihood: int,
+    source_count: int,
+    indicators: list[str],
+    notes: Optional[str] = None,
+) -> None:
+    """Log a suppression detection event.
+
+    This logs to:
+    - Console (with rich formatting)
+    - noremo.log (main log)
+    - suppressed.log (human-readable suppression log)
+    - suppressed.json (machine-readable JSON lines)
+    """
+    logger = get_logger()
+
+    # Create log record with extra data
+    suppression_data = {
+        "event": "suppression",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "article": {
+            "title": article_title,
+            "url": article_url,
+            "excerpt": article_excerpt,
+        },
+        "legitimacy_rating": legitimacy_rating,
+        "suppression_likelihood": suppression_likelihood,
+        "source_count": source_count,
+        "indicators": indicators,
+        "notes": notes,
+    }
+
+    # Log message
+    message = f'Potential suppression: "{article_title}" (legit: {legitimacy_rating}/10, supp: {suppression_likelihood}/10)'
+
+    # Create a custom log record
+    logger.warning(
+        message,
+        extra={
+            "suppression_event": True,
+            "suppression_data": suppression_data,
+            "url": article_url,
+        },
     )

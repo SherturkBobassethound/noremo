@@ -105,6 +105,7 @@ class Article(Base):
     url: Mapped[str] = mapped_column(String(2048), nullable=False, unique=True)
     title: Mapped[str] = mapped_column(String(1024), nullable=False)
     author: Mapped[Optional[str]] = mapped_column(String(512))
+    excerpt: Mapped[Optional[str]] = mapped_column(String(500))  # First ~200 chars of content
     published_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     first_seen_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
