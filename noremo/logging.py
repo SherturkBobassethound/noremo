@@ -85,6 +85,34 @@ class JSONSuppressionHandler(RotatingFileHandler):
                 self.handleError(record)
 
 
+class AlertFileHandler(RotatingFileHandler):
+    """Handler specifically for alert events - writes to alerts.log."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """Only emit records tagged as alert events."""
+        if getattr(record, "alert_event", False):
+            super().emit(record)
+
+
+class JSONAlertHandler(RotatingFileHandler):
+    """Handler that writes alert events as JSON lines."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """Write alert events as JSON."""
+        if not getattr(record, "alert_event", False):
+            return
+
+        alert_data = getattr(record, "alert_data", None)
+        if alert_data:
+            try:
+                json_line = json.dumps(alert_data, default=str) + "\n"
+                stream = self.stream
+                stream.write(json_line)
+                self.flush()
+            except Exception:
+                self.handleError(record)
+
+
 class NoremoFormatter(logging.Formatter):
     """Custom formatter for Noremo log files."""
 
@@ -100,6 +128,8 @@ class NoremoFormatter(logging.Formatter):
             level = "REMOVAL"
         elif getattr(record, "suppression_event", False):
             level = "SUPPRESSION"
+        elif getattr(record, "alert_event", False):
+            level = "ALERT"
         elif getattr(record, "scan_event", False):
             level = "SCAN"
         elif getattr(record, "check_event", False):
@@ -209,6 +239,27 @@ def setup_logging(
     )
     json_suppressed_handler.setLevel(logging.INFO)
     logger.addHandler(json_suppressed_handler)
+
+    # Alerts log file handler (human-readable)
+    alerts_log_path = log_dir / "alerts.log"
+    alerts_handler = AlertFileHandler(
+        alerts_log_path,
+        maxBytes=10 * 1024 * 1024,
+        backupCount=10,
+    )
+    alerts_handler.setFormatter(NoremoFormatter())
+    alerts_handler.setLevel(logging.INFO)
+    logger.addHandler(alerts_handler)
+
+    # JSON alerts handler (machine-readable)
+    json_alerts_path = log_dir / "alerts.json"
+    json_alerts_handler = JSONAlertHandler(
+        json_alerts_path,
+        maxBytes=10 * 1024 * 1024,
+        backupCount=10,
+    )
+    json_alerts_handler.setLevel(logging.INFO)
+    logger.addHandler(json_alerts_handler)
 
     # Error log handler
     error_log_path = log_dir / "errors.log"
@@ -352,5 +403,59 @@ def log_suppression(
             "suppression_event": True,
             "suppression_data": suppression_data,
             "url": article_url,
+        },
+    )
+
+
+def log_alert(
+    alert_type: str,
+    channel: str,
+    article_title: str,
+    article_url: str,
+    success: bool,
+    error: Optional[str] = None,
+    extra_data: Optional[dict] = None,
+) -> None:
+    """Log an alert event to all outputs.
+
+    This logs to:
+    - Console (with rich formatting)
+    - noremo.log (main log)
+    - alerts.log (human-readable alert log)
+    - alerts.json (machine-readable JSON lines)
+    """
+    logger = get_logger()
+
+    # Create log record with extra data
+    alert_data = {
+        "event": "alert",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "alert_type": alert_type,
+        "channel": channel,
+        "article": {
+            "title": article_title,
+            "url": article_url,
+        },
+        "success": success,
+        "error": error,
+    }
+
+    if extra_data:
+        alert_data.update(extra_data)
+
+    # Log message
+    status = "sent" if success else f"failed: {error}"
+    message = f'Alert {status} via {channel}: "{article_title[:50]}"'
+
+    # Create a custom log record
+    log_level = logging.INFO if success else logging.WARNING
+    logger.log(
+        log_level,
+        message,
+        extra={
+            "alert_event": True,
+            "alert_data": alert_data,
+            "url": article_url,
+            "channel": channel,
         },
     )

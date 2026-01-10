@@ -76,6 +76,74 @@ class Settings(BaseSettings):
         description="User-Agent header for HTTP requests",
     )
 
+    # Ollama LLM Configuration
+    ollama_url: str = Field(
+        default="http://localhost:11434",
+        description="Ollama API base URL",
+    )
+    ollama_model: str = Field(
+        default="deepseek-r1:8b",
+        description="Ollama model to use (e.g., deepseek-r1:8b, llama3.2, mistral)",
+    )
+    ollama_timeout: int = Field(
+        default=120,
+        description="Timeout for Ollama requests in seconds",
+    )
+    llm_max_tokens: int = Field(
+        default=2000,
+        description="Maximum tokens for LLM responses",
+    )
+    llm_temperature: float = Field(
+        default=0.3,
+        description="LLM temperature (lower = more deterministic)",
+    )
+
+    # NLP Configuration
+    spacy_model: str = Field(
+        default="en_core_web_sm",
+        description="spaCy model for NER (en_core_web_sm, en_core_web_md, en_core_web_lg)",
+    )
+
+    # Sentence-Transformers Configuration
+    embedding_model: str = Field(
+        default="all-MiniLM-L6-v2",
+        description="Sentence-transformers model for embeddings",
+    )
+    similarity_threshold: float = Field(
+        default=0.75,
+        description="Minimum cosine similarity for story correlation (0-1)",
+    )
+
+    # Alert Configuration
+    alerts_enabled: bool = Field(
+        default=True,
+        description="Enable/disable all alerts",
+    )
+    desktop_notifications: bool = Field(
+        default=True,
+        description="Enable macOS desktop notifications",
+    )
+    slack_webhook_url: Optional[str] = Field(
+        default=None,
+        description="Slack incoming webhook URL",
+    )
+    discord_webhook_url: Optional[str] = Field(
+        default=None,
+        description="Discord webhook URL",
+    )
+    alert_min_suppression: int = Field(
+        default=7,
+        description="Minimum suppression score to trigger alerts (1-10)",
+    )
+    alert_min_legitimacy: int = Field(
+        default=6,
+        description="Minimum legitimacy score to trigger alerts (1-10)",
+    )
+    alert_cooldown_minutes: int = Field(
+        default=60,
+        description="Minimum minutes between alerts for same article",
+    )
+
     def get_log_path(self, name: str) -> Path:
         """Get full path for a log file."""
         self.log_dir.mkdir(parents=True, exist_ok=True)

@@ -11,6 +11,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     String,
     Text,
     func,
@@ -239,6 +240,23 @@ class SuppressedNews(Base):
     # Keywords/topics extracted for cross-referencing
     keywords: Mapped[Optional[list]] = mapped_column(JSONB, default=list)
 
+    # LLM Analysis Results
+    llm_summary: Mapped[Optional[str]] = mapped_column(Text)
+    llm_analysis: Mapped[Optional[dict]] = mapped_column(JSONB)
+    llm_confidence: Mapped[Optional[float]] = mapped_column(Float)
+    llm_analyzed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    llm_model: Mapped[Optional[str]] = mapped_column(String(100))
+
+    # NLP Analysis Results
+    entities: Mapped[Optional[dict]] = mapped_column(JSONB)  # {persons:[], orgs:[], locations:[]}
+    sentiment_score: Mapped[Optional[float]] = mapped_column(Float)  # -1.0 to 1.0
+    sentiment_label: Mapped[Optional[str]] = mapped_column(String(20))  # positive/negative/neutral
+
+    # Semantic Similarity
+    embedding: Mapped[Optional[bytes]] = mapped_column(LargeBinary)  # Serialized numpy array
+    similar_article_ids: Mapped[Optional[list]] = mapped_column(JSONB)  # [article_id, ...]
+    cluster_id: Mapped[Optional[int]] = mapped_column(Integer)
+
     # Relationships
     article: Mapped["Article"] = relationship()
 
@@ -246,7 +264,37 @@ class SuppressedNews(Base):
         Index("ix_suppressed_news_analyzed_at", "analyzed_at"),
         Index("ix_suppressed_news_legitimacy", "legitimacy_rating"),
         Index("ix_suppressed_news_suppression", "suppression_likelihood"),
+        Index("ix_suppressed_news_cluster", "cluster_id"),
     )
 
     def __repr__(self) -> str:
         return f"<SuppressedNews(id={self.id}, article_id={self.article_id}, legitimacy={self.legitimacy_rating}, suppression={self.suppression_likelihood})>"
+
+
+class AlertEvent(Base):
+    """Log of sent alerts for tracking and deduplication."""
+
+    __tablename__ = "alert_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    alert_type: Mapped[str] = mapped_column(String(50), nullable=False)  # suppression, removal
+    channel: Mapped[str] = mapped_column(String(50), nullable=False)  # desktop, slack, discord
+    article_id: Mapped[Optional[int]] = mapped_column(ForeignKey("articles.id"))
+    sent_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    payload: Mapped[Optional[dict]] = mapped_column(JSONB)  # Full alert content
+    success: Mapped[bool] = mapped_column(Boolean, default=True)
+    error_message: Mapped[Optional[str]] = mapped_column(Text)
+
+    # Relationships
+    article: Mapped[Optional["Article"]] = relationship()
+
+    __table_args__ = (
+        Index("ix_alert_events_sent_at", "sent_at"),
+        Index("ix_alert_events_article_id", "article_id"),
+        Index("ix_alert_events_channel", "channel"),
+    )
+
+    def __repr__(self) -> str:
+        return f"<AlertEvent(id={self.id}, type='{self.alert_type}', channel='{self.channel}', success={self.success})>"

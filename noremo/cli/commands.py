@@ -31,6 +31,15 @@ from noremo.db import Article, Removal, Source, get_session, init_db
 from noremo.db.models import ArticleStatus, SourceType
 from noremo.logging import get_logger, log_removal, log_suppression, setup_logging
 
+# Optional dependency checking for intelligence features
+from noremo.intelligence.utils import (
+    HAS_SPACY,
+    HAS_TEXTBLOB,
+    HAS_SENTENCE_TRANSFORMERS,
+    HAS_SKLEARN,
+    get_missing_dependencies,
+)
+
 app = typer.Typer(
     name="noremo",
     help="News Removal Monitor - Detect censored and removed news articles",
@@ -923,7 +932,573 @@ def suppression_detail(
                 console.print(f"\n[bold]Analysis Notes:[/bold]")
                 console.print(f"  [dim]{record.notes}[/dim]")
 
+            # Show LLM analysis if available
+            if record.llm_summary:
+                console.print(f"\n[bold magenta]LLM Analysis:[/bold magenta]")
+                console.print(f"  Model: {record.llm_model or 'Unknown'}")
+                console.print(f"  Confidence: {record.llm_confidence:.0%}" if record.llm_confidence else "")
+                console.print(f"\n  [italic]{record.llm_summary}[/italic]")
+
+            # Show NLP analysis if available
+            if record.entities:
+                console.print(f"\n[bold blue]NLP Entities:[/bold blue]")
+                if record.entities.get("persons"):
+                    console.print(f"  People: {', '.join(record.entities['persons'][:5])}")
+                if record.entities.get("organizations"):
+                    console.print(f"  Organizations: {', '.join(record.entities['organizations'][:5])}")
+                if record.entities.get("locations"):
+                    console.print(f"  Locations: {', '.join(record.entities['locations'][:5])}")
+
+            if record.sentiment_label:
+                console.print(f"\n[bold]Sentiment:[/bold] {record.sentiment_label} ({record.sentiment_score:.2f})")
+
+            # Show similar articles if available
+            if record.similar_article_ids:
+                console.print(f"\n[bold]Similar Articles:[/bold] {len(record.similar_article_ids)} found")
+
     asyncio.run(_detail())
+
+
+# ============================================================================
+# Intelligence Commands
+# ============================================================================
+
+@app.command("llm-status")
+def llm_status():
+    """Check Ollama connection and available models."""
+    from noremo.intelligence.llm.client import OllamaClient
+
+    async def _status():
+        client = OllamaClient()
+
+        try:
+            if not await client.is_available():
+                print_error(f"Ollama not available at {settings.ollama_url}")
+                print_info("Make sure Ollama is running: ollama serve")
+                return
+
+            print_success(f"Ollama connected at {settings.ollama_url}")
+
+            models = await client.list_models()
+            if models:
+                console.print(f"\n[bold]Available Models:[/bold]")
+                for model in models:
+                    size_gb = model.size / (1024**3)
+                    is_configured = model.name == settings.ollama_model or model.name.startswith(f"{settings.ollama_model}:")
+                    marker = " [green]← configured[/green]" if is_configured else ""
+                    console.print(f"  • {model.name} ({size_gb:.1f} GB){marker}")
+            else:
+                print_warning("No models installed. Install with: ollama pull <model>")
+                print_info(f"Recommended: ollama pull {settings.ollama_model}")
+
+            # Check if configured model exists
+            if not await client.model_exists():
+                print_warning(f"Configured model '{settings.ollama_model}' not found")
+                print_info(f"Install with: ollama pull {settings.ollama_model}")
+
+        finally:
+            await client.close()
+
+    asyncio.run(_status())
+
+
+@app.command("llm-analyze")
+def llm_analyze(
+    article_id: Optional[int] = typer.Argument(None, help="Specific article ID to analyze"),
+    limit: int = typer.Option(10, "--limit", "-l", help="Maximum articles to analyze"),
+    min_suppression: int = typer.Option(5, "--min-suppression", help="Only analyze articles with this suppression score or higher"),
+    force: bool = typer.Option(False, "--force", "-f", help="Re-analyze even if already analyzed"),
+):
+    """Analyze articles using LLM for deeper insights."""
+    from noremo.db.models import SuppressedNews
+    from noremo.intelligence.llm.client import OllamaClient
+    from noremo.intelligence.llm.analyzer import LLMAnalyzer
+
+    async def _analyze():
+        async with get_session() as session:
+            client = OllamaClient()
+
+            if not await client.is_available():
+                print_error("Ollama not available. Run 'noremo llm-status' for details.")
+                return
+
+            analyzer = LLMAnalyzer(session, client)
+
+            try:
+                if article_id:
+                    # Analyze specific article
+                    result = await session.execute(
+                        select(Article).where(Article.id == article_id)
+                    )
+                    article = result.scalar_one_or_none()
+
+                    if not article:
+                        print_error(f"Article not found: {article_id}")
+                        return
+
+                    await session.refresh(article, ["source", "snapshots"])
+
+                    print_info(f"Analyzing: {article.title[:60]}...")
+                    result = await analyzer.analyze_article(article)
+                    await analyzer.save_analysis(result)
+                    await session.commit()
+
+                    console.print(f"\n[bold]LLM Analysis Complete[/bold]")
+                    console.print(f"Confidence: {result.confidence:.0%}")
+                    console.print(f"\n[cyan]Summary:[/cyan]\n{result.summary}")
+
+                else:
+                    # Batch analyze high-suppression articles
+                    query = select(SuppressedNews).where(
+                        SuppressedNews.suppression_likelihood >= min_suppression
+                    )
+                    if not force:
+                        query = query.where(SuppressedNews.llm_analyzed_at.is_(None))
+                    query = query.order_by(SuppressedNews.suppression_likelihood.desc()).limit(limit)
+
+                    result = await session.execute(query)
+                    records = result.scalars().all()
+
+                    if not records:
+                        print_info("No articles to analyze. Run 'noremo analyze-suppression' first.")
+                        return
+
+                    print_info(f"Analyzing {len(records)} articles with LLM...")
+
+                    with create_progress() as progress:
+                        task = progress.add_task("LLM Analysis...", total=len(records))
+
+                        for record in records:
+                            await session.refresh(record, ["article"])
+                            if record.article:
+                                await session.refresh(record.article, ["source", "snapshots"])
+
+                                try:
+                                    result = await analyzer.analyze_article(record.article, record)
+                                    await analyzer.save_analysis(result)
+                                except Exception as e:
+                                    console.print(f"[red]Error analyzing {record.article_id}: {e}[/red]")
+
+                            progress.advance(task)
+
+                    await session.commit()
+                    print_success(f"LLM analysis complete for {len(records)} articles")
+
+            finally:
+                await analyzer.close()
+
+    asyncio.run(_analyze())
+
+
+@app.command("nlp-analyze")
+def nlp_analyze(
+    article_id: Optional[int] = typer.Argument(None, help="Specific article ID to analyze"),
+    limit: int = typer.Option(50, "--limit", "-l", help="Maximum articles to analyze"),
+):
+    """Run NLP analysis (entities, sentiment) on articles."""
+    # Check for required dependencies
+    if not HAS_SPACY or not HAS_TEXTBLOB:
+        missing = []
+        if not HAS_SPACY:
+            missing.append("spacy")
+        if not HAS_TEXTBLOB:
+            missing.append("textblob")
+        print_error(f"NLP analysis requires: {', '.join(missing)}")
+        print_info("Install with: pip install " + " ".join(missing))
+        print_info("Or install all intelligence dependencies: pip install noremo\\[intelligence]")
+        if not HAS_SPACY:
+            print_info("After installing spacy, run: python -m spacy download en_core_web_sm")
+        raise typer.Exit(1)
+
+    from noremo.db.models import SuppressedNews
+    from noremo.intelligence.nlp.processor import NLPProcessor
+
+    async def _analyze():
+        async with get_session() as session:
+            processor = NLPProcessor(session)
+
+            if article_id:
+                # Analyze specific article
+                result = await session.execute(
+                    select(Article).where(Article.id == article_id)
+                )
+                article = result.scalar_one_or_none()
+
+                if not article:
+                    print_error(f"Article not found: {article_id}")
+                    return
+
+                await session.refresh(article, ["snapshots"])
+
+                print_info(f"Analyzing: {article.title[:60]}...")
+                nlp_result = await processor.analyze_article(article)
+                await processor.save_analysis(nlp_result)
+                await session.commit()
+
+                console.print(f"\n[bold]NLP Analysis Complete[/bold]")
+                console.print(f"\n[bold]Entities:[/bold]")
+                console.print(f"  People: {', '.join(nlp_result.entities.persons[:5]) or 'None'}")
+                console.print(f"  Organizations: {', '.join(nlp_result.entities.organizations[:5]) or 'None'}")
+                console.print(f"  Locations: {', '.join(nlp_result.entities.locations[:5]) or 'None'}")
+                console.print(f"\n[bold]Sentiment:[/bold] {nlp_result.sentiment.label} ({nlp_result.sentiment.polarity:.2f})")
+
+            else:
+                # Batch analyze
+                query = (
+                    select(Article)
+                    .where(Article.status == ArticleStatus.ACTIVE.value)
+                    .order_by(Article.first_seen_at.desc())
+                    .limit(limit)
+                )
+                result = await session.execute(query)
+                articles = result.scalars().all()
+
+                if not articles:
+                    print_info("No articles to analyze")
+                    return
+
+                print_info(f"Running NLP analysis on {len(articles)} articles...")
+
+                with create_progress() as progress:
+                    task = progress.add_task("NLP Analysis...", total=len(articles))
+
+                    for article in articles:
+                        await session.refresh(article, ["snapshots"])
+                        try:
+                            nlp_result = await processor.analyze_article(article)
+                            await processor.save_analysis(nlp_result)
+                        except Exception as e:
+                            console.print(f"[red]Error: {e}[/red]")
+                        progress.advance(task)
+
+                await session.commit()
+                print_success(f"NLP analysis complete for {len(articles)} articles")
+
+    asyncio.run(_analyze())
+
+
+@app.command("entities")
+def list_entities(
+    entity_type: Optional[str] = typer.Option(None, "--type", "-t", help="Filter: persons, organizations, locations"),
+    limit: int = typer.Option(50, "--limit", "-l", help="Maximum results"),
+):
+    """List extracted entities across all articles."""
+    from noremo.db.models import SuppressedNews
+    from collections import Counter
+
+    async def _list():
+        async with get_session() as session:
+            query = select(SuppressedNews).where(SuppressedNews.entities.isnot(None))
+            result = await session.execute(query)
+            records = result.scalars().all()
+
+            if not records:
+                print_info("No entities found. Run 'noremo nlp-analyze' first.")
+                return
+
+            # Aggregate entities
+            persons = Counter()
+            orgs = Counter()
+            locations = Counter()
+
+            for record in records:
+                if record.entities:
+                    for p in record.entities.get("persons", []):
+                        persons[p] += 1
+                    for o in record.entities.get("organizations", []):
+                        orgs[o] += 1
+                    for loc in record.entities.get("locations", []):
+                        locations[loc] += 1
+
+            if entity_type == "persons" or entity_type is None:
+                console.print(f"\n[bold]Top People:[/bold]")
+                for name, count in persons.most_common(limit if entity_type else 15):
+                    console.print(f"  {name}: {count}")
+
+            if entity_type == "organizations" or entity_type is None:
+                console.print(f"\n[bold]Top Organizations:[/bold]")
+                for name, count in orgs.most_common(limit if entity_type else 15):
+                    console.print(f"  {name}: {count}")
+
+            if entity_type == "locations" or entity_type is None:
+                console.print(f"\n[bold]Top Locations:[/bold]")
+                for name, count in locations.most_common(limit if entity_type else 15):
+                    console.print(f"  {name}: {count}")
+
+    asyncio.run(_list())
+
+
+@app.command("correlate")
+def correlate(
+    article_id: Optional[int] = typer.Argument(None, help="Find articles similar to this one"),
+    rebuild: bool = typer.Option(False, "--rebuild", help="Rebuild all embeddings"),
+    limit: int = typer.Option(10, "--limit", "-l", help="Number of similar articles to show"),
+):
+    """Find correlated articles across sources using semantic similarity."""
+    # Check for required dependencies
+    if not HAS_SENTENCE_TRANSFORMERS:
+        print_error("Semantic correlation requires 'sentence-transformers'")
+        print_info("Install with: pip install sentence-transformers")
+        print_info("Or install all intelligence dependencies: pip install noremo\\[intelligence]")
+        print_info("Note: sentence-transformers requires PyTorch, which may need Python <= 3.12")
+        raise typer.Exit(1)
+
+    from noremo.intelligence.similarity.correlator import StoryCorrelator
+
+    async def _correlate():
+        async with get_session() as session:
+            correlator = StoryCorrelator(session)
+
+            if rebuild:
+                # Rebuild all embeddings
+                query = select(Article).where(Article.status == ArticleStatus.ACTIVE.value)
+                result = await session.execute(query)
+                articles = result.scalars().all()
+
+                print_info(f"Building embeddings for {len(articles)} articles...")
+
+                for article in articles:
+                    await session.refresh(article, ["snapshots"])
+
+                with create_progress() as progress:
+                    task = progress.add_task("Generating embeddings...", total=len(articles))
+                    count = await correlator.compute_all_embeddings(articles)
+                    progress.update(task, completed=len(articles))
+
+                print_success(f"Generated {count} embeddings")
+                return
+
+            if article_id:
+                # Find similar to specific article
+                result = await session.execute(
+                    select(Article).where(Article.id == article_id)
+                )
+                article = result.scalar_one_or_none()
+
+                if not article:
+                    print_error(f"Article not found: {article_id}")
+                    return
+
+                await session.refresh(article, ["source", "snapshots"])
+
+                print_info(f"Finding articles similar to: {article.title[:50]}...")
+
+                correlation = await correlator.find_similar(article, limit=limit)
+                await correlator.save_correlation(correlation)
+                await session.commit()
+
+                if not correlation.similar_articles:
+                    print_info("No similar articles found above threshold")
+                    return
+
+                console.print(f"\n[bold]Similar Articles ({correlation.unique_sources} unique sources):[/bold]")
+                for sim in correlation.similar_articles:
+                    console.print(f"\n  [{sim.similarity_score:.0%}] {sim.title[:60]}...")
+                    console.print(f"       Source: {sim.source_name}")
+            else:
+                print_info("Specify an article ID or use --rebuild to generate all embeddings")
+
+    asyncio.run(_correlate())
+
+
+@app.command("clusters")
+def list_clusters(
+    n_clusters: int = typer.Option(10, "--clusters", "-n", help="Number of clusters to create"),
+    rebuild: bool = typer.Option(False, "--rebuild", help="Rebuild clusters"),
+):
+    """List story clusters (related articles from different sources)."""
+    # Check for required dependencies (only needed for rebuild)
+    if rebuild and (not HAS_SENTENCE_TRANSFORMERS or not HAS_SKLEARN):
+        missing = []
+        if not HAS_SENTENCE_TRANSFORMERS:
+            missing.append("sentence-transformers")
+        if not HAS_SKLEARN:
+            missing.append("scikit-learn")
+        print_error(f"Clustering requires: {', '.join(missing)}")
+        print_info("Install with: pip install " + " ".join(missing))
+        print_info("Or install all intelligence dependencies: pip install noremo\\[intelligence]")
+        raise typer.Exit(1)
+
+    from noremo.db.models import SuppressedNews
+    from noremo.intelligence.similarity.correlator import StoryCorrelator
+
+    async def _clusters():
+        async with get_session() as session:
+            if rebuild:
+                correlator = StoryCorrelator(session)
+                print_info("Clustering articles...")
+
+                clusters = await correlator.cluster_articles(n_clusters=n_clusters)
+
+                console.print(f"\n[bold]Created {len(clusters)} clusters:[/bold]")
+                for cluster_id, article_ids in sorted(clusters.items(), key=lambda x: -len(x[1])):
+                    console.print(f"\n[bold]Cluster {cluster_id}[/bold] ({len(article_ids)} articles)")
+
+                    # Show sample articles
+                    for aid in article_ids[:3]:
+                        result = await session.execute(select(Article).where(Article.id == aid))
+                        article = result.scalar_one_or_none()
+                        if article:
+                            console.print(f"  • {article.title[:60]}...")
+
+                    if len(article_ids) > 3:
+                        console.print(f"  ... and {len(article_ids) - 3} more")
+
+            else:
+                # Show existing clusters
+                query = (
+                    select(SuppressedNews.cluster_id, func.count().label("count"))
+                    .where(SuppressedNews.cluster_id.isnot(None))
+                    .group_by(SuppressedNews.cluster_id)
+                    .order_by(func.count().desc())
+                )
+                result = await session.execute(query)
+                cluster_counts = result.all()
+
+                if not cluster_counts:
+                    print_info("No clusters found. Run 'noremo clusters --rebuild' to create them.")
+                    return
+
+                console.print(f"\n[bold]Story Clusters:[/bold]")
+                for cluster_id, count in cluster_counts[:20]:
+                    console.print(f"  Cluster {cluster_id}: {count} articles")
+
+    asyncio.run(_clusters())
+
+
+@app.command("test-alerts")
+def test_alerts(
+    channel: str = typer.Option("all", "--channel", "-c", help="Test specific channel: desktop, slack, discord, all"),
+):
+    """Send test alerts to configured channels."""
+    from noremo.intelligence.alerts.manager import AlertManager
+
+    async def _test():
+        async with get_session() as session:
+            manager = AlertManager(session)
+            results = await manager.test_alerts()
+
+            if not results:
+                print_warning("No alert channels configured")
+                print_info("Configure with environment variables:")
+                print_info("  NOREMO_SLACK_WEBHOOK_URL=https://hooks.slack.com/...")
+                print_info("  NOREMO_DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/...")
+                return
+
+            console.print("\n[bold]Alert Test Results:[/bold]")
+            for ch, success in results.items():
+                if channel != "all" and ch != channel:
+                    continue
+                status = "[green]✓ Success[/green]" if success else "[red]✗ Failed[/red]"
+                console.print(f"  {ch}: {status}")
+
+    asyncio.run(_test())
+
+
+@app.command("configure-alerts")
+def configure_alerts(
+    show: bool = typer.Option(False, "--show", "-s", help="Show current configuration"),
+):
+    """Show alert configuration (set via environment variables)."""
+    console.print("\n[bold]Alert Configuration:[/bold]")
+    console.print(f"  Alerts enabled: {'[green]Yes[/green]' if settings.alerts_enabled else '[red]No[/red]'}")
+    console.print(f"  Desktop notifications: {'[green]Yes[/green]' if settings.desktop_notifications else '[red]No[/red]'}")
+    console.print(f"  Slack webhook: {'[green]Configured[/green]' if settings.slack_webhook_url else '[dim]Not set[/dim]'}")
+    console.print(f"  Discord webhook: {'[green]Configured[/green]' if settings.discord_webhook_url else '[dim]Not set[/dim]'}")
+    console.print(f"  Min suppression for alert: {settings.alert_min_suppression}/10")
+    console.print(f"  Min legitimacy for alert: {settings.alert_min_legitimacy}/10")
+    console.print(f"  Alert cooldown: {settings.alert_cooldown_minutes} minutes")
+
+    console.print("\n[bold]To configure, set environment variables:[/bold]")
+    console.print("  NOREMO_ALERTS_ENABLED=true")
+    console.print("  NOREMO_DESKTOP_NOTIFICATIONS=true")
+    console.print("  NOREMO_SLACK_WEBHOOK_URL=https://hooks.slack.com/...")
+    console.print("  NOREMO_DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/...")
+    console.print("  NOREMO_ALERT_MIN_SUPPRESSION=7")
+    console.print("  NOREMO_ALERT_MIN_LEGITIMACY=6")
+
+
+@app.command("alert-history")
+def alert_history(
+    limit: int = typer.Option(50, "--limit", "-l", help="Number of alerts to show"),
+    channel: Optional[str] = typer.Option(None, "--channel", "-c", help="Filter by channel"),
+):
+    """Show history of sent alerts."""
+    from noremo.intelligence.alerts.manager import AlertManager
+
+    async def _history():
+        async with get_session() as session:
+            manager = AlertManager(session)
+            alerts = await manager.get_alert_history(limit=limit, channel=channel)
+
+            if not alerts:
+                print_info("No alerts sent yet")
+                return
+
+            from rich.table import Table
+
+            table = Table(title="Alert History")
+            table.add_column("Time", style="dim")
+            table.add_column("Type")
+            table.add_column("Channel")
+            table.add_column("Status")
+            table.add_column("Article", max_width=40)
+
+            for alert in alerts:
+                status = "[green]✓[/green]" if alert.success else f"[red]✗ {alert.error_message or ''}[/red]"
+                time_str = alert.sent_at.strftime("%Y-%m-%d %H:%M") if alert.sent_at else ""
+
+                # Article is already eager-loaded by get_alert_history
+                article_title = alert.article.title[:40] if alert.article else ""
+
+                table.add_row(
+                    time_str,
+                    alert.alert_type,
+                    alert.channel,
+                    status,
+                    article_title,
+                )
+
+            console.print(table)
+
+    asyncio.run(_history())
+
+
+@app.command("intelligence")
+def run_intelligence(
+    skip_llm: bool = typer.Option(False, "--skip-llm", help="Skip LLM analysis"),
+    skip_nlp: bool = typer.Option(False, "--skip-nlp", help="Skip NLP analysis"),
+    skip_correlation: bool = typer.Option(False, "--skip-correlation", help="Skip similarity correlation"),
+    limit: int = typer.Option(50, "--limit", "-l", help="Maximum articles to process"),
+):
+    """Run the full intelligence analysis pipeline."""
+    import subprocess
+
+    # Show dependency status
+    missing = get_missing_dependencies()
+    if missing:
+        print_warning(f"Some optional dependencies not installed: {', '.join(missing)}")
+        print_info("Install with: pip install noremo\\[intelligence]")
+        print_info("Some pipeline steps may be skipped.\n")
+
+    console.print("\n[bold]Running Intelligence Pipeline[/bold]")
+
+    # Step 1: NLP Analysis
+    if not skip_nlp:
+        console.print("\n[blue]Step 1: NLP Analysis[/blue]")
+        subprocess.run(["noremo", "nlp-analyze", "--limit", str(limit)], check=False)
+
+    # Step 2: Correlation/Embeddings
+    if not skip_correlation:
+        console.print("\n[blue]Step 2: Building Embeddings[/blue]")
+        subprocess.run(["noremo", "correlate", "--rebuild"], check=False)
+
+    # Step 3: LLM Analysis (only for high-priority)
+    if not skip_llm:
+        console.print("\n[blue]Step 3: LLM Analysis[/blue]")
+        subprocess.run(["noremo", "llm-analyze", "--limit", "10", "--min-suppression", "6"], check=False)
+
+    print_success("Intelligence pipeline complete")
 
 
 if __name__ == "__main__":
